@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""
+vlora_rx_bridge.py — LoRa → ATAK
+Buffer entire Codec2 stream, strip partial frames, decode at once
+"""
+import socket
+import struct
+import time
+import logging
+import numpy as np
+import soxr
+import pycodec2
+import opuslib
+
+UDP_LISTEN_HOST = "127.0.0.1"
+UDP_LISTEN_PORT = 4244
+
+VX_GROUP   = "239.5.5.1"
+VX_PORT    = 17501
+VX_BIND_IP = "10.20.24.1"
+
+RTP_SSRC   = 0x06165C5B
+RTP_PT     = 0x00
+
+CODEC2_FRAME_BYTES = 8
+OPUS_FRAME_SAMPLES = 960
+SILENCE_TIMEOUT    = 0.5
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [vlora_rx] %(message)s",
+)
+log = logging.getLogger("vlora_rx")
+
+
+def build_rtp(seq, timestamp):
+    return struct.pack("!BBHII", 0x80, RTP_PT,
+                       seq & 0xffff, timestamp & 0xffffffff, RTP_SSRC)
+
+
+def decode_and_inject(c2_buffer, tx, enc, seq, timestamp):
+    # Strip any partial frame at the end
+    usable = len(c2_buffer) - (len(c2_buffer) % CODEC2_FRAME_BYTES)
+    stripped = len(c2_buffer) - usable
+    if stripped:
+        log.warning(f"Stripped {stripped} partial bytes from stream")
+
+    c2_state = pycodec2.Codec2(3200)
+    pcm8_all = []
+    for i in range(0, usable, CODEC2_FRAME_BYTES):
+        frame = c2_buffer[i:i + CODEC2_FRAME_BYTES]
+        pcm8_all.append(c2_state.decode(frame))
+
+    if not pcm8_all:
+        return seq, timestamp, 0
+
+    pcm8 = np.concatenate(pcm8_all)
+    pcm48 = soxr.resample(pcm8.astype(np.float32), 8000, 48000, quality='MQ')
+    pcm48_i16 = np.clip(pcm48, -32768, 32767).astype(np.int16)
+
+    frames = 0
+    for i in range(0, len(pcm48_i16) - OPUS_FRAME_SAMPLES, OPUS_FRAME_SAMPLES):
+        frame_bytes = pcm48_i16[i:i + OPUS_FRAME_SAMPLES].tobytes()
+        try:
+            opus = enc.encode(frame_bytes, OPUS_FRAME_SAMPLES)
+        except Exception as e:
+            log.error(f"Opus encode failed: {e}")
+            continue
+        tx.sendto(build_rtp(seq, timestamp) + opus, (VX_GROUP, VX_PORT))
+        seq       += 1
+        timestamp += OPUS_FRAME_SAMPLES
+        frames    += 1
+        time.sleep(0.020)
+
+    return seq, timestamp, frames
+
+
+def main():
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    rx.bind((UDP_LISTEN_HOST, UDP_LISTEN_PORT))
+    rx.settimeout(0.1)
+
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+    tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                  socket.inet_aton(VX_BIND_IP))
+
+    enc = opuslib.Encoder(48000, 1, opuslib.APPLICATION_VOIP)
+
+    seq       = 1000
+    timestamp = 0
+    c2_buffer = bytearray()
+    last_rx   = 0
+    receiving = False
+
+    log.info(f"Listening Codec2 on UDP {UDP_LISTEN_HOST}:{UDP_LISTEN_PORT}")
+    log.info(f"Injecting RTP/Opus → {VX_GROUP}:{VX_PORT} via {VX_BIND_IP}")
+
+    while True:
+        try:
+            data, addr = rx.recvfrom(2048)
+            c2_buffer.extend(data)
+            last_rx   = time.time()
+            receiving = True
+
+        except socket.timeout:
+            if receiving and time.time() - last_rx > SILENCE_TIMEOUT:
+                receiving = False
+                log.info(f"Stream ended — decoding {len(c2_buffer)}B Codec2")
+                seq, timestamp, frames = decode_and_inject(
+                    bytes(c2_buffer), tx, enc, seq, timestamp
+                )
+                log.info(f"Injected {frames} RTP frames")
+                c2_buffer = bytearray()
+
+
+if __name__ == "__main__":
+    main()
