@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+
+*.bak
+*.backup*
+*.pre-*
+pre-*.bak
+
+.env
+.env.*
+*.key
+*.pem
+*.crt
+
+archive/
