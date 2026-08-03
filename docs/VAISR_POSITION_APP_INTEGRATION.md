@@ -9,7 +9,7 @@
 
 # Executive Summary
 
-This project extended the Nucleus Meshtastic ATAK bridge to support native Meshtastic `POSITION_APP` packets transmitted by a VAISR Copilot.
+This project extended the Nucleus Meshtastic ATAK bridge to support native Meshtastic `POSITION_APP` packets transmitted by a SPEC 5 Copilot, this module is what I call the Visual Airial Intelligence Surveillance Resonance (VAISR) node.
 
 Prior to this work, the bridge only processed Meshtastic `ATAK_FORWARDER` packets. Although the VAISR Copilot successfully transmitted GPS updates across the LoRa mesh, those position reports were never displayed inside ATAK because they were transmitted as native Meshtastic position packets rather than ATAK-forwarded Cursor-on-Target (CoT) messages.
 
