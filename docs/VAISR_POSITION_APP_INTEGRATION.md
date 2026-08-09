@@ -360,3 +360,14 @@ By leveraging the decoded position information already provided by the Meshtasti
 The implementation preserves the original ATAK forwarding pipeline while extending the bridge to support native Meshtastic position reporting. Deployment on both Alpha and Bravo confirmed identical operation, successful multicast injection, and accurate visualization of the VAISR device within ATAK.
 
 The result is a lightweight, maintainable solution that integrates native Meshtastic GPS telemetry into the ATAK ecosystem while preserving compatibility with the existing Nucleus architecture.
+
+## Current VAISR Position Filtering and ATAK Symbology
+
+The current VAISR integration includes additional processing intended to improve ATAK visualization and reduce the effect of noisy GPS fixes.
+
+### Native ATAK Air Symbol
+
+VAISR is published using the CoT type:
+
+```text
+a-f-A-M-H-Q

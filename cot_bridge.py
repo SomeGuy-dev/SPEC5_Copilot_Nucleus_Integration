@@ -18,6 +18,7 @@ Usage:
     python3 cot_bridge.py [--port /dev/ttyACM0] [--debug]
 """
 
+import math
 import argparse
 import ipaddress
 import json
@@ -53,6 +54,10 @@ CHAT_MCAST_GROUP = "224.10.10.1"
 CHAT_MCAST_PORT = 17012
 
 MCAST_IF = "br-lan"
+
+# VAISR ATAK symbology
+VAISR_COT_TYPE = "a-f-A-M-H-Q"
+VAISR_ICONSETPATH = ""
 
 # ── LoRa config ─────────────────────────────────────────────────
 
@@ -104,6 +109,126 @@ mcast_send_sock = None
 iface = None
 my_node_num = None
 local_subnet = None
+
+_vaisr_fix_history = []
+_vaisr_pending_fixes = []
+_vaisr_lock = threading.Lock()
+def _vaisr_distance_m(lat1, lon1, lat2, lon2):
+    """Return great-circle distance between two coordinates in meters."""
+    radius_m = 6371000.0
+
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1)
+        * math.cos(phi2)
+        * math.sin(dlambda / 2.0) ** 2
+    )
+
+    return 2.0 * radius_m * math.asin(
+        min(1.0, math.sqrt(a))
+    )
+
+
+def _vaisr_accept_fix(lat, lon, fix_epoch, reported_speed):
+    """
+    Cluster-based VAISR GPS filter.
+
+    - Accept fixes within 20 m of the recent accepted cluster.
+    - Reject isolated GPS jumps.
+    - Allow plausible motion when reported speed >= 3 m/s.
+    - Re-anchor after 3 mutually consistent fixes in a new location.
+    """
+    global _vaisr_fix_history
+    global _vaisr_pending_fixes
+
+    try:
+        lat = float(lat)
+        lon = float(lon)
+        fix_epoch = float(fix_epoch)
+        speed = max(0.0, float(reported_speed or 0.0))
+    except (TypeError, ValueError):
+        return True
+
+    with _vaisr_lock:
+        if not _vaisr_fix_history:
+            _vaisr_fix_history.append((lat, lon, fix_epoch))
+            return True
+
+        lats = sorted(x[0] for x in _vaisr_fix_history)
+        lons = sorted(x[1] for x in _vaisr_fix_history)
+
+        center_lat = lats[len(lats) // 2]
+        center_lon = lons[len(lons) // 2]
+
+        distance_from_cluster = _vaisr_distance_m(
+            center_lat,
+            center_lon,
+            lat,
+            lon,
+        )
+
+        if distance_from_cluster <= 20.0:
+            _vaisr_fix_history.append((lat, lon, fix_epoch))
+            _vaisr_fix_history = _vaisr_fix_history[-5:]
+            _vaisr_pending_fixes.clear()
+            return True
+
+        last_lat, last_lon, last_epoch = _vaisr_fix_history[-1]
+        dt = fix_epoch - last_epoch
+
+        if dt > 0 and speed >= 3.0:
+            distance_from_last = _vaisr_distance_m(
+                last_lat,
+                last_lon,
+                lat,
+                lon,
+            )
+
+            allowed_motion = speed * dt + 15.0
+
+            if distance_from_last <= allowed_motion:
+                _vaisr_fix_history.append((lat, lon, fix_epoch))
+                _vaisr_fix_history = _vaisr_fix_history[-5:]
+                _vaisr_pending_fixes.clear()
+                return True
+
+        _vaisr_pending_fixes.append((lat, lon, fix_epoch))
+        _vaisr_pending_fixes = _vaisr_pending_fixes[-3:]
+
+        if len(_vaisr_pending_fixes) == 3:
+            p0, p1, p2 = _vaisr_pending_fixes
+
+            d01 = _vaisr_distance_m(p0[0], p0[1], p1[0], p1[1])
+            d12 = _vaisr_distance_m(p1[0], p1[1], p2[0], p2[1])
+            d02 = _vaisr_distance_m(p0[0], p0[1], p2[0], p2[1])
+
+            if max(d01, d12, d02) <= 20.0:
+                logger.info(
+                    "VAISR GPS filter re-anchor | new cluster %.7f, %.7f",
+                    lat,
+                    lon,
+                )
+
+                _vaisr_fix_history = list(_vaisr_pending_fixes)
+                _vaisr_pending_fixes.clear()
+                return True
+
+        logger.warning(
+            "VAISR GPS outlier rejected | %.1fm from cluster | "
+            "reported=%.1fm/s | candidate=%.7f,%.7f",
+            distance_from_cluster,
+            speed,
+            lat,
+            lon,
+        )
+
+        return False
+
 
 # VLoRa UDP forward socket (for RX voice → FTS)
 _vlora_fwd_sock = None
@@ -359,29 +484,66 @@ def onReceive(packet, interface):
         lon = position.get("longitude")
         hae = position.get("altitudeHae", 0)
 
+        # Meshtastic groundTrack is encoded in 1e-5 degrees.
+        ground_track_raw = position.get("groundTrack")
+        ground_speed = position.get("groundSpeed")
+
+        course = None
+        if ground_track_raw is not None:
+            try:
+                course = float(ground_track_raw) / 100000.0
+            except (TypeError, ValueError):
+                course = None
+
+        speed = None
+        if ground_speed is not None:
+            try:
+                speed = float(ground_speed)
+            except (TypeError, ValueError):
+                speed = None
+
         if lat is not None and lon is not None:
-            now_epoch = time.time()
+            # Prefer the GPS fix timestamp carried by POSITION_APP.
+            # Fall back to local receipt time if unavailable/invalid.
+            try:
+                fix_epoch = float(position.get("time", time.time()))
+            except (TypeError, ValueError):
+                fix_epoch = time.time()
+
+            if not _vaisr_accept_fix(lat, lon, fix_epoch, ground_speed):
+                return
+
             cot_time = time.strftime(
                 "%Y-%m-%dT%H:%M:%SZ",
-                time.gmtime(now_epoch),
+                time.gmtime(fix_epoch),
             )
             cot_stale = time.strftime(
                 "%Y-%m-%dT%H:%M:%SZ",
-                time.gmtime(now_epoch + 120),
+                time.gmtime(fix_epoch + 120),
             )
+
+            track_xml = ""
+            if course is not None or speed is not None:
+                track_course = course if course is not None else 0.0
+                track_speed = speed if speed is not None else 0.0
+                track_xml = (
+                    f'<track course="{track_course:.2f}" '
+                    f'speed="{track_speed:.2f}"/>'
+                )
 
             cot_xml = (
                 f'<event version="2.0" '
                 f'uid="meshtastic-02eb8f10" '
-                f'type="a-f-G-U-C" '
+                f'type="{VAISR_COT_TYPE}" '
                 f'how="m-g" '
                 f'time="{cot_time}" '
                 f'start="{cot_time}" '
                 f'stale="{cot_stale}">'
                 f'<point lat="{lat}" lon="{lon}" '
-                f'hae="{hae}" ce="10" le="10"/>'
+                f'hae="{hae}" ce="30" le="50"/>'
                 f'<detail>'
                 f'<contact callsign="VAISR"/>'
+                f'{track_xml}'
                 f'</detail>'
                 f'</event>'
             )
